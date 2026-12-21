@@ -5,33 +5,30 @@ use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Image, ImageFormat, px, rgb};
+use gpui_kit::{App, Hsla, Image, ImageFormat, px, rgb, transparent_black};
 
 use crate::core::risk::RiskLevel;
+
+/// Raw PNG bytes for the application icon (used by GPUI and the macOS menu bar item).
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app-icon.png");
 
 /// Cached application icon embedded from `assets/app-icon.png`.
 pub fn app_icon() -> Arc<Image> {
     static ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../assets/app-icon.png").to_vec(),
-        ))
+        Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec()))
     });
     ICON.clone()
 }
 
-/// UI typeface (bundled in `assets/fonts`).
-pub const FONT_UI: &str = "Inter";
-/// Typeface for indicators: IPs, hashes, CVE IDs, URLs.
+/// Primary terminal-HUD typeface (bundled in `assets/fonts`).
 pub const FONT_MONO: &str = "JetBrains Mono";
 
-/// Type scale in pixels.
+/// Compact terminal-HUD type scale in pixels.
 pub mod text {
-    pub const DISPLAY: f32 = 24.0;
-    pub const TITLE: f32 = 18.0;
-    pub const BODY: f32 = 14.0;
-    pub const SMALL: f32 = 13.0;
-    pub const CAPTION: f32 = 12.0;
+    pub const TITLE: f32 = 14.0;
+    pub const BODY: f32 = 12.5;
+    pub const SMALL: f32 = 11.5;
+    pub const CAPTION: f32 = 10.5;
 }
 
 macro_rules! palette {
@@ -105,16 +102,16 @@ pub fn apply(cx: &mut App) {
 
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
-        theme.font_family = FONT_UI.into();
+        theme.font_family = FONT_MONO.into();
         theme.font_size = px(text::BODY);
         theme.mono_font_family = FONT_MONO.into();
-        theme.mono_font_size = px(text::SMALL);
+        theme.mono_font_size = px(text::BODY);
         theme.radius = px(8.0);
         theme.radius_lg = px(12.0);
         theme.shadow = false;
 
         let c = &mut theme.colors;
-        c.background = bg();
+        c.background = transparent_black();
         c.foreground = text();
         c.border = border();
         c.input = border_strong();
@@ -159,7 +156,7 @@ pub fn apply(cx: &mut App) {
 
         c.title_bar = bg();
         c.title_bar_border = border();
-        c.window_border = border();
+        c.window_border = transparent_black();
         c.scrollbar_thumb = border_strong();
         c.scrollbar_thumb_hover = text_muted();
     });

@@ -1,4 +1,4 @@
-//! Small presentational building blocks shared by the views.
+//! Compact terminal-HUD presentational building blocks shared across the HUD and report.
 
 use gpui_kit::component::h_flex;
 use gpui_kit::{Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px};
@@ -6,57 +6,44 @@ use gpui_kit::{Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, 
 use super::theme::{FONT_MONO, colors, text};
 use crate::core::analysis::IndicatorKind;
 
-/// A bordered panel on the surface color.
-pub fn card() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap_4()
-        .p_5()
-        .bg(colors::surface())
-        .border_1()
-        .border_color(colors::border())
-        .rounded(px(12.0))
-}
-
-/// Quiet uppercase section heading.
+/// Compact terminal-style section heading with accent dot and `//` marker.
 pub fn section_label(title: &'static str, accent: Hsla) -> Div {
     h_flex()
-        .gap_2()
+        .gap_1p5()
         .items_center()
-        .child(div().size(px(6.0)).rounded_full().bg(accent))
+        .child(div().size(px(5.0)).rounded_full().bg(accent))
         .child(
-            div()
-                .text_size(px(12.0))
+            mono(format!("// {title}"))
+                .text_size(px(text::CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::text_secondary())
-                .child(title),
+                .text_color(colors::text_secondary()),
         )
 }
 
-/// Subtle horizontal divider.
+/// Hairline horizontal divider.
 pub fn divider() -> Div {
-    div().h(px(1.0)).w_full().bg(colors::border())
+    div().h(px(1.0)).w_full().bg(colors::border().opacity(0.75))
 }
 
-/// A small pill with tinted background, e.g. `IPv4`, `HIGH · 78`.
+/// Compact monospace badge with tinted background, e.g. `IPv4`, `HIGH 78`.
 pub fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .flex_none()
-        .px_2()
-        .py_0p5()
-        .rounded(px(6.0))
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(5.0))
         .bg(color.opacity(0.12))
         .border_1()
-        .border_color(color.opacity(0.3))
+        .border_color(color.opacity(0.32))
+        .font_family(FONT_MONO)
         .text_color(color)
-        .text_size(px(text::CAPTION))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(10.0))
+        .line_height(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
 }
 
-/// The detected indicator type badge.
+/// Detected indicator kind badge.
 pub fn kind_pill(kind: IndicatorKind) -> Div {
     let color = if kind == IndicatorKind::Unknown {
         colors::text_muted()
@@ -66,7 +53,24 @@ pub fn kind_pill(kind: IndicatorKind) -> Div {
     pill(kind.label(), color)
 }
 
-/// Monospace text for indicators and URLs.
+/// Micro keyboard-shortcut badge (`⇥`, `↵`, `⌘K`, `esc`).
+pub fn kbd(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(colors::raised().opacity(0.85))
+        .border_1()
+        .border_color(colors::border_strong().opacity(0.75))
+        .font_family(FONT_MONO)
+        .text_size(px(9.5))
+        .line_height(px(13.0))
+        .text_color(colors::text_secondary())
+        .child(label.into())
+}
+
+/// Monospace text block (`JetBrains Mono`).
 pub fn mono(value: impl Into<SharedString>) -> Div {
     div().font_family(FONT_MONO).child(value.into())
 }
@@ -83,12 +87,11 @@ pub fn ellipsize_middle(value: &str, max: usize) -> String {
     format!("{head}…{tail}")
 }
 
-/// Secondary muted caption text.
+/// Secondary muted monospace caption.
 pub fn caption(value: impl Into<SharedString>) -> impl IntoElement {
-    div()
+    mono(value)
         .text_size(px(text::CAPTION))
         .text_color(colors::text_muted())
-        .child(value.into())
 }
 
 #[cfg(test)]

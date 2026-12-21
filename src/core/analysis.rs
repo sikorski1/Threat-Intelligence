@@ -153,9 +153,10 @@ const fn step(label: &'static str, source: &'static str) -> PipelineStep {
 pub fn pipeline(kind: IndicatorKind) -> Vec<PipelineStep> {
     let mut steps = vec![step("Detecting indicator type", "Local parser")];
     if kind.is_ip() || kind.is_hash() || kind == IndicatorKind::Domain {
+        let ai_source = provider::ProviderKind::from_env().source_label();
         steps.extend([
             step("Querying threat intelligence", "VirusTotal"),
-            step("Generating AI report", "AI analyst"),
+            step("Generating AI report", ai_source),
         ]);
     }
     steps
@@ -346,7 +347,8 @@ mod tests {
             .into_iter()
             .map(|step| step.source)
             .collect();
-        assert_eq!(sources, ["Local parser", "VirusTotal", "AI analyst"]);
+        let expected_ai = provider::ProviderKind::from_env().source_label();
+        assert_eq!(sources, ["Local parser", "VirusTotal", expected_ai]);
     }
 
     #[test]
