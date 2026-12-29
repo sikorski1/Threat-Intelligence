@@ -110,7 +110,7 @@ pub enum Fact {
     },
     ActivelyExploited {
         cve: String,
-        /// Date the vulnerability was added to the catalog, as YYYY-MM-DD.
+        /// Date the vulnerability was added to the catalog, as YYYY-MM-DD. Empty when missing.
         since: String,
         required_action: String,
     },

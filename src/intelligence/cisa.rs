@@ -1,6 +1,7 @@
 //! Active exploitation status from the CISA Known Exploited Vulnerabilities catalog.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -13,9 +14,18 @@ const SOURCE: &str = "CISA KEV";
 const CATALOG_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
+const MAX_CATALOG_AGE: u64 = 60 * 60;
+
+/// The last downloaded catalog, shared by every lookup while the app runs.
+static CACHE: Mutex<Option<Arc<Catalog>>> = Mutex::new(None);
+
+/// The whole catalog. Callers that keep it longer can use [`Catalog::download`] themselves.
 #[derive(Deserialize)]
-struct Catalog {
+pub struct Catalog {
     vulnerabilities: Vec<Entry>,
+    /// Unix time in seconds of the download.
+    #[serde(skip)]
+    fetched_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -23,27 +33,85 @@ struct Catalog {
 struct Entry {
     #[serde(rename = "cveID")]
     cve_id: String,
-    vulnerability_name: String,
-    date_added: String,
-    required_action: String,
-    due_date: String,
-    known_ransomware_campaign_use: String,
+    // Optional, so that one incomplete entry does not make the whole catalog unreadable.
+    vulnerability_name: Option<String>,
+    date_added: Option<String>,
+    required_action: Option<String>,
+    due_date: Option<String>,
+    known_ransomware_campaign_use: Option<String>,
 }
 
-/// Checks all CVEs with one download of the catalog.
+/// Checks all CVEs in the catalog, which is downloaded at most once an hour.
 ///
 /// `NotFound` means CISA has not confirmed exploitation, not that there is none.
 pub fn lookup(cves: &[&str]) -> SourceReport {
-    SourceReport::new(SOURCE, find(cves))
-}
-
-fn find(cves: &[&str]) -> Result<Option<Findings>, String> {
     let cves: Vec<&str> = cves.iter().map(|cve| cve.trim()).collect();
     let is_cve = |cve: &&str| IndicatorKind::detect(cve) == IndicatorKind::Cve;
     if cves.is_empty() || !cves.iter().all(is_cve) {
-        return Err("CISA KEV lookup supports CVE identifiers only.".into());
+        let message = "CISA KEV lookup supports CVE identifiers only.";
+        return SourceReport::new(SOURCE, Err(message.into()));
     }
-    parse(&fetch()?, &cves)
+    match cached_catalog() {
+        Ok(catalog) => SourceReport {
+            fetched_at: catalog.fetched_at,
+            ..SourceReport::new(SOURCE, Ok(catalog.find(&cves)))
+        },
+        Err(message) => SourceReport::new(SOURCE, Err(message)),
+    }
+}
+
+/// Failed downloads are not kept, so the next lookup tries again.
+fn cached_catalog() -> Result<Arc<Catalog>, String> {
+    // Held during the download, so that concurrent lookups wait for it instead of repeating it.
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(catalog) = cache.as_ref().filter(|catalog| catalog.is_fresh(now())) {
+        return Ok(catalog.clone());
+    }
+    let catalog = Arc::new(Catalog::download()?);
+    *cache = Some(catalog.clone());
+    Ok(catalog)
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+impl Catalog {
+    pub fn download() -> Result<Self, String> {
+        let mut catalog = Self::parse(&fetch()?)?;
+        catalog.fetched_at = now();
+        Ok(catalog)
+    }
+
+    pub fn parse(body: &str) -> Result<Self, String> {
+        let catalog: Self =
+            serde_json::from_str(body).map_err(|_| "Could not read the CISA KEV catalog.")?;
+        // An empty catalog is a broken download, not proof that a CVE is unlisted.
+        if catalog.vulnerabilities.is_empty() {
+            return Err("The CISA KEV catalog is empty.".into());
+        }
+        Ok(catalog)
+    }
+
+    /// Returns `None` when the catalog lists none of the CVEs.
+    pub fn find(&self, cves: &[&str]) -> Option<Findings> {
+        let listed: Vec<&Entry> = self
+            .vulnerabilities
+            .iter()
+            .filter(|entry| {
+                cves.iter()
+                    .any(|cve| entry.cve_id.eq_ignore_ascii_case(cve))
+            })
+            .collect();
+        (!listed.is_empty()).then(|| findings(&listed))
+    }
+
+    fn is_fresh(&self, now: u64) -> bool {
+        now.checked_sub(self.fetched_at)
+            .is_some_and(|age| age < MAX_CATALOG_AGE)
+    }
 }
 
 fn fetch() -> Result<String, String> {
@@ -63,25 +131,7 @@ fn fetch() -> Result<String, String> {
     }
 }
 
-fn parse(body: &str, cves: &[&str]) -> Result<Option<Findings>, String> {
-    let catalog: Catalog =
-        serde_json::from_str(body).map_err(|_| "Could not read the CISA KEV catalog.")?;
-    // An empty catalog is a broken download, not proof that a CVE is unlisted.
-    if catalog.vulnerabilities.is_empty() {
-        return Err("The CISA KEV catalog is empty.".into());
-    }
-    let listed: Vec<Entry> = catalog
-        .vulnerabilities
-        .into_iter()
-        .filter(|entry| {
-            cves.iter()
-                .any(|cve| entry.cve_id.eq_ignore_ascii_case(cve))
-        })
-        .collect();
-    Ok((!listed.is_empty()).then(|| findings(listed)))
-}
-
-fn findings(entries: Vec<Entry>) -> Findings {
+fn findings(entries: &[&Entry]) -> Findings {
     let context = entries
         .iter()
         .map(|entry| {
@@ -98,7 +148,11 @@ fn findings(entries: Vec<Entry>) -> Findings {
     let references = entries
         .iter()
         .map(|entry| Reference {
-            name: SOURCE.into(),
+            name: if entries.len() > 1 {
+                format!("{SOURCE} · {}", entry.cve_id)
+            } else {
+                SOURCE.into()
+            },
             url: format!(
                 "https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext={}",
                 entry.cve_id
@@ -106,11 +160,11 @@ fn findings(entries: Vec<Entry>) -> Findings {
         })
         .collect();
     let facts = entries
-        .into_iter()
+        .iter()
         .map(|entry| Fact::ActivelyExploited {
-            cve: entry.cve_id,
-            since: entry.date_added,
-            required_action: entry.required_action,
+            cve: entry.cve_id.clone(),
+            since: entry.date_added.clone().unwrap_or_default(),
+            required_action: entry.required_action.clone().unwrap_or_default(),
         })
         .collect();
     Findings {
@@ -130,8 +184,9 @@ mod tests {
 
     #[test]
     fn finds_exploited_cve_in_any_letter_case() {
-        let findings = parse(CATALOG, &["CVE-2020-8203", "cve-2021-44228"])
+        let findings = Catalog::parse(CATALOG)
             .unwrap()
+            .find(&["CVE-2020-8203", "cve-2021-44228"])
             .unwrap();
         assert!(matches!(
             &findings.facts[0],
@@ -140,14 +195,48 @@ mod tests {
         ));
         assert_eq!(findings.context[0]["used_in_ransomware_campaigns"], "Known");
         assert_eq!(findings.facts.len(), 1);
+        assert_eq!(findings.references[0].name, "CISA KEV");
         assert!(findings.references[0].url.ends_with("CVE-2021-44228"));
     }
 
     #[test]
     fn separates_unlisted_cves_from_failures() {
-        assert_eq!(parse(CATALOG, &["CVE-2020-8203"]).unwrap(), None);
-        assert!(parse(r#"{"vulnerabilities":[]}"#, &["CVE-2020-8203"]).is_err());
-        assert!(parse("<html>", &["CVE-2020-8203"]).is_err());
+        assert_eq!(
+            Catalog::parse(CATALOG).unwrap().find(&["CVE-2020-8203"]),
+            None
+        );
+        assert!(Catalog::parse(r#"{"vulnerabilities":[]}"#).is_err());
+        assert!(Catalog::parse("<html>").is_err());
         assert!(matches!(lookup(&["8.8.8.8"]).outcome, Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn reads_incomplete_entries_and_names_each_cve() {
+        let body = r#"{"vulnerabilities":[
+            {"cveID":"CVE-2021-0001","dateAdded":"2021-11-03","requiredAction":"Update."},
+            {"cveID":"CVE-2021-0002","dateAdded":null}
+        ]}"#;
+        let findings = Catalog::parse(body)
+            .unwrap()
+            .find(&["CVE-2021-0001", "CVE-2021-0002"])
+            .unwrap();
+        let names: Vec<&str> = findings
+            .references
+            .iter()
+            .map(|reference| reference.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["CISA KEV · CVE-2021-0001", "CISA KEV · CVE-2021-0002"]
+        );
+    }
+
+    #[test]
+    fn refreshes_an_old_catalog() {
+        let mut catalog = Catalog::parse(CATALOG).unwrap();
+        catalog.fetched_at = 1_000;
+        assert!(catalog.is_fresh(1_000 + MAX_CATALOG_AGE - 1));
+        assert!(!catalog.is_fresh(1_000 + MAX_CATALOG_AGE));
+        assert!(!catalog.is_fresh(999));
     }
 }

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
+use ureq::http::Uri;
 
 use super::{Fact, Findings, Reference, SourceReport};
 use crate::core::analysis::IndicatorKind;
@@ -11,6 +12,8 @@ use crate::core::analysis::IndicatorKind;
 const SOURCE: &str = "NVD";
 /// Popular libraries affect hundreds of downstream products, far more than a report can use.
 const MAX_PRODUCTS: usize = 5;
+/// Some CVEs list every affected release on its own.
+const MAX_VERSIONS: usize = 8;
 const MAX_REFERENCES: usize = 5;
 
 #[derive(Deserialize)]
@@ -249,7 +252,7 @@ fn findings(cve: Cve) -> Findings {
     let text = description.to_ascii_lowercase();
     products.sort_by_key(|(product, _)| {
         let name = product.rsplit('/').next().unwrap_or(product);
-        !text.contains(&name.replace('_', " ").to_ascii_lowercase())
+        !text.contains(&name.to_ascii_lowercase())
     });
     if products.len() > MAX_PRODUCTS {
         gaps.push(format!(
@@ -257,6 +260,20 @@ fn findings(cve: Cve) -> Findings {
             products.len()
         ));
         products.truncate(MAX_PRODUCTS);
+    }
+    let mut shortened = false;
+    for (_, versions) in &mut products {
+        if versions.len() > MAX_VERSIONS {
+            // Ranges say more than single releases.
+            versions.sort_by_key(|version| !version.contains(['<', '>']));
+            versions.truncate(MAX_VERSIONS);
+            shortened = true;
+        }
+    }
+    if shortened {
+        gaps.push(format!(
+            "Only {MAX_VERSIONS} affected version entries per product are shown. NVD lists more."
+        ));
     }
     facts.extend(
         products
@@ -282,11 +299,18 @@ fn findings(cve: Cve) -> Findings {
             .iter()
             .filter(|link| link.tags.iter().any(|t| t == tag))
         {
+            let Some(host) = web_host(&link.url) else {
+                continue;
+            };
+            let name = format!("{tag} · {host}");
+            // One link per label, so that every source chip in the HUD is different.
             if references.len() < MAX_REFERENCES
-                && references.iter().all(|reference| reference.url != link.url)
+                && references
+                    .iter()
+                    .all(|reference| reference.url != link.url && reference.name != name)
             {
                 references.push(Reference {
-                    name: tag.into(),
+                    name,
                     url: link.url.clone(),
                 });
             }
@@ -306,6 +330,16 @@ fn findings(cve: Cve) -> Findings {
         references,
         gaps,
     }
+}
+
+/// Returns the host of a web link, or `None` for links that must not reach the OS handler.
+fn web_host(url: &str) -> Option<String> {
+    let uri: Uri = url.parse().ok()?;
+    if !matches!(uri.scheme_str(), Some("https" | "http")) {
+        return None;
+    }
+    let host = uri.host()?.to_ascii_lowercase();
+    Some(host.strip_prefix("www.").unwrap_or(&host).into())
 }
 
 fn english(texts: &[Text]) -> impl Iterator<Item = &str> {
@@ -370,7 +404,12 @@ fn analyzed_products(configurations: &[Configuration]) -> Vec<Product> {
         } else {
             format!("{version} {update}")
         };
-        add_version(&mut products, format!("{vendor}/{product}"), versions);
+        let name = if vendor == product {
+            product.clone()
+        } else {
+            format!("{vendor}/{product}")
+        };
+        add_version(&mut products, name.replace('_', " "), versions);
     }
     products
 }
@@ -470,7 +509,14 @@ mod tests {
             findings.references[0].url,
             "https://nvd.nist.gov/vuln/detail/CVE-2021-44228"
         );
-        assert_eq!(findings.references.len(), MAX_REFERENCES);
+        let mut names: Vec<&str> = findings
+            .references
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(names.len() > 1 && names.len() <= MAX_REFERENCES);
+        names.sort_unstable();
+        assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
         // The raw response is about 87 KB, too much for a local model.
         assert!(findings.context.to_string().len() < 6_000);
     }
@@ -479,7 +525,7 @@ mod tests {
     fn reads_npm_library_versions() {
         let findings = fixture!("CVE-2020-8203").unwrap();
         assert_eq!(cvss(&findings), Some(("3.1", 7.4, "high")));
-        assert_eq!(affected(&findings)[0], ("lodash/lodash", vec!["< 4.17.20"]));
+        assert_eq!(affected(&findings)[0], ("lodash", vec!["< 4.17.20"]));
     }
 
     #[test]
@@ -513,6 +559,73 @@ mod tests {
         assert!(!status_message(429, true).contains("NVD_API_KEY"));
         assert!(status_message(404, true).contains("NVD_API_KEY"));
         assert_eq!(status_message(503, false), "NVD returned HTTP 503.");
+    }
+
+    #[test]
+    fn keeps_only_web_links_and_labels_them_with_the_host() {
+        assert_eq!(
+            web_host("https://www.GitHub.com/a/b?c=d#e").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            web_host("https://github.com@evil.example/").as_deref(),
+            Some("evil.example")
+        );
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "github.com",
+            "",
+        ] {
+            assert_eq!(web_host(url), None, "{url}");
+        }
+
+        let mut body: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/nvd/CVE-2020-8203.json"))
+                .unwrap();
+        body["vulnerabilities"][0]["cve"]["references"] = json!([
+            { "url": "file:///Applications/Calculator.app", "tags": ["Patch"] },
+            { "url": "https://github.com/lodash/lodash/pull/1", "tags": ["Patch"] },
+            { "url": "https://github.com/lodash/lodash/pull/2", "tags": ["Patch"] },
+            { "url": "https://www.oracle.com/alert.html", "tags": ["Vendor Advisory"] },
+        ]);
+        let findings = parse(&body.to_string()).unwrap().unwrap();
+        let names: Vec<&str> = findings
+            .references
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["NVD", "Patch · github.com", "Vendor Advisory · oracle.com"]
+        );
+    }
+
+    #[test]
+    fn limits_versions_and_keeps_ranges_first() {
+        let mut matches: Vec<_> = (0..30)
+            .map(|n| {
+                json!({ "vulnerable": true, "criteria": format!("cpe:2.3:a:acme:mail_server:1.{n}:*:*:*:*:*:*:*") })
+            })
+            .collect();
+        matches.push(json!({
+            "vulnerable": true,
+            "criteria": "cpe:2.3:a:acme:mail_server:*:*:*:*:*:*:*:*",
+            "versionEndExcluding": "3.0",
+        }));
+        let mut body: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/nvd/CVE-2020-8203.json"))
+                .unwrap();
+        body["vulnerabilities"][0]["cve"]["configurations"] =
+            json!([{ "nodes": [{ "cpeMatch": matches }] }]);
+        let findings = parse(&body.to_string()).unwrap().unwrap();
+
+        let products = affected(&findings);
+        assert_eq!(products[0].0, "acme/mail server");
+        assert_eq!(products[0].1.len(), MAX_VERSIONS);
+        assert_eq!(products[0].1[0], "< 3.0");
+        assert!(findings.gaps[0].contains("NVD lists more"));
     }
 
     #[test]

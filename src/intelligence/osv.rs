@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Fact, Findings, Reference, SourceReport};
-use crate::core::analysis::{PackageRef, parse_package};
+use crate::core::analysis::{IndicatorKind, PackageRef, parse_package};
 
 const SOURCE: &str = "OSV.dev";
 /// Old versions of popular packages have dozens of advisories.
@@ -15,6 +15,8 @@ const MAX_ADVISORIES: usize = 10;
 const MAX_REFERENCES: usize = 5;
 const MAX_UPGRADE_CHECKS: usize = 3;
 const MAX_PAGES: usize = 10;
+const MAX_UNFIXED_NAMES: usize = 3;
+const MAX_SUMMARY_CHARS: usize = 200;
 
 #[derive(Default, Deserialize)]
 struct Response {
@@ -72,7 +74,7 @@ struct Advisory {
 
 impl Advisory {
     fn cves(&self) -> Vec<String> {
-        let is_cve = |id: &&String| id.starts_with("CVE-");
+        let is_cve = |id: &&String| IndicatorKind::detect(id) == IndicatorKind::Cve;
         self.ids.iter().filter(is_cve).cloned().collect()
     }
 }
@@ -82,9 +84,16 @@ impl Advisory {
 /// OSV.dev answers the same way for unknown packages and for packages without known
 /// vulnerabilities, so `NotFound` covers both.
 pub fn lookup(package: &str) -> (SourceReport, Vec<String>) {
+    // One client for the whole lookup, so that upgrade checks reuse the connection.
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .https_only(true)
+        .build();
+    let client = ureq::Agent::new_with_config(config);
     let result = parse_package(package.trim())
         .ok_or_else(|| "OSV.dev lookup supports npm and PyPI packages with a version.".into())
-        .and_then(|package| investigate(&package, query));
+        .and_then(|package| investigate(&package, |package| query(&client, package)));
     let (result, cves) = match result {
         Ok(Some((findings, cves))) => (Ok(Some(findings)), cves),
         Ok(None) => (Ok(None), vec![]),
@@ -93,13 +102,7 @@ pub fn lookup(package: &str) -> (SourceReport, Vec<String>) {
     (SourceReport::new(SOURCE, result), cves)
 }
 
-fn query(package: &PackageRef) -> Result<Vec<Vulnerability>, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .max_redirects(0)
-        .https_only(true)
-        .build();
-    let client = ureq::Agent::new_with_config(config);
+fn query(client: &ureq::Agent, package: &PackageRef) -> Result<Vec<Vulnerability>, String> {
     let mut vulnerabilities = Vec::new();
     let mut page_token = String::new();
     for _ in 0..MAX_PAGES {
@@ -225,6 +228,12 @@ fn advisories(package: &PackageRef, mut vulnerabilities: Vec<Vulnerability>) -> 
             ids.retain(|id| !known.ids.contains(id));
             known.ids.extend(ids);
             known.fixed_in = known.fixed_in.take().or(fixed_in);
+            if known.severity == "unknown" {
+                known.severity = severity;
+            }
+            if known.summary.is_empty() {
+                known.summary = summary;
+            }
         } else {
             advisories.push(Advisory {
                 ids,
@@ -238,17 +247,26 @@ fn advisories(package: &PackageRef, mut vulnerabilities: Vec<Vulnerability>) -> 
 }
 
 fn summary(vulnerability: &Vulnerability) -> String {
-    let text = vulnerability
-        .summary
-        .as_deref()
-        .or(vulnerability.details.as_deref())
+    // Details are Markdown and often open with a heading such as "### Impact".
+    let line = [&vulnerability.summary, &vulnerability.details]
+        .into_iter()
+        .flatten()
+        .flat_map(|text| text.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
         .unwrap_or_default();
-    text.lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(200)
-        .collect()
+    shorten(line, MAX_SUMMARY_CHARS)
+}
+
+/// Cuts long text after a whole word and marks the cut with an ellipsis.
+fn shorten(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.into();
+    }
+    let cut: String = text.chars().take(max_chars).collect();
+    let end = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    let cut = cut[..end].trim_end_matches(|c: char| c.is_whitespace() || ",;:.".contains(c));
+    format!("{cut}…")
 }
 
 fn severity(vulnerability: &Vulnerability) -> String {
@@ -304,8 +322,12 @@ fn safe_version(
     let mut upgrade = package.clone();
     upgrade.version = upgrade_version(found)?;
     for _ in 0..MAX_UPGRADE_CHECKS {
-        let vulnerabilities = query(&upgrade)
-            .map_err(|_| format!("Could not confirm that {} is safe.", upgrade.version))?;
+        let vulnerabilities = query(&upgrade).map_err(|_| {
+            format!(
+                "Could not confirm that {} has no known vulnerabilities.",
+                upgrade.version
+            )
+        })?;
         let remaining = advisories(&upgrade, vulnerabilities);
         if remaining.is_empty() {
             return Ok(upgrade.version);
@@ -316,22 +338,41 @@ fn safe_version(
 }
 
 /// The lowest version that includes the fix for every advisory.
+///
+/// When some have no fix, the error names them and the version that fixes the rest.
 fn upgrade_version(advisories: &[Advisory]) -> Result<String, String> {
-    let mut highest: Option<&String> = None;
-    for advisory in advisories {
-        let Some(fixed) = &advisory.fixed_in else {
-            return Err(format!(
-                "OSV.dev lists no fixed version for {}.",
-                advisory.ids[0]
-            ));
-        };
-        if highest.is_none_or(|highest| compare_versions(fixed, highest).is_gt()) {
-            highest = Some(fixed);
-        }
+    let highest = advisories
+        .iter()
+        .filter_map(|advisory| advisory.fixed_in.as_ref())
+        .max_by(|a, b| compare_versions(a, b));
+    let unfixed: Vec<&Advisory> = advisories
+        .iter()
+        .filter(|advisory| advisory.fixed_in.is_none())
+        .collect();
+    if unfixed.is_empty() {
+        return highest
+            .cloned()
+            .ok_or_else(|| "OSV.dev lists no fixed version.".into());
     }
-    highest
-        .cloned()
-        .ok_or_else(|| "OSV.dev lists no fixed version.".into())
+
+    let names: Vec<&str> = unfixed
+        .iter()
+        .take(MAX_UNFIXED_NAMES)
+        .map(|advisory| advisory.ids[0].as_str())
+        .collect();
+    let mut message = format!("OSV.dev lists no fixed version for {}", names.join(", "));
+    if unfixed.len() > names.len() {
+        message += &format!(" and {} more", unfixed.len() - names.len());
+    }
+    message.push('.');
+    // No version of a malicious package is worth recommending.
+    let malicious = unfixed
+        .iter()
+        .any(|advisory| advisory.ids.iter().any(|id| id.starts_with("MAL-")));
+    if let Some(version) = highest.filter(|_| !malicious) {
+        message += &format!(" Upgrading to {version} fixes the other known vulnerabilities.");
+    }
+    Err(message)
 }
 
 /// Orders npm and PyPI versions by release number, with pre-releases before the release.
@@ -467,6 +508,62 @@ mod tests {
         let responses = [("3.3.6", fixture!("event-stream-3.3.6")), ("4.0.0", "{}")];
         let (findings, _) = offline("event-stream@3.3.6", &responses).unwrap();
         assert_eq!(upgrade(&findings), Some("4.0.0"));
+    }
+
+    #[test]
+    fn suggests_a_partial_upgrade_when_one_advisory_has_no_fix() {
+        let advisory = |id: &str, fixed_in: Option<&str>| Advisory {
+            ids: vec![id.into()],
+            summary: String::new(),
+            severity: "high".into(),
+            fixed_in: fixed_in.map(Into::into),
+        };
+        let mut found = vec![
+            advisory("GHSA-1", Some("1.9.0")),
+            advisory("GHSA-2", None),
+            advisory("GHSA-3", Some("1.10.0")),
+        ];
+        assert_eq!(
+            upgrade_version(&found).unwrap_err(),
+            "OSV.dev lists no fixed version for GHSA-2. Upgrading to 1.10.0 fixes the other known vulnerabilities."
+        );
+        found.push(advisory("MAL-1", None));
+        assert_eq!(
+            upgrade_version(&found).unwrap_err(),
+            "OSV.dev lists no fixed version for GHSA-2, MAL-1."
+        );
+    }
+
+    #[test]
+    fn ignores_malformed_cve_aliases() {
+        let body = r#"{"vulns":[{"id":"GHSA-1","aliases":["CVE-2021-23337","CVE-PENDING"]}]}"#;
+        let (_, cves) = offline("demo@1.0.0", &[("1.0.0", body)]).unwrap();
+        assert_eq!(cves, ["CVE-2021-23337"]);
+    }
+
+    #[test]
+    fn fills_missing_details_from_the_merged_advisory() {
+        let body = r##"{"vulns":[
+            {"id":"GHSA-1","aliases":["MAL-1"],"summary":""},
+            {"id":"MAL-1","summary":" ","details":"\n### Impact\nSteals tokens."}
+        ]}"##;
+        let (findings, _) = offline("demo@1.0.0", &[("1.0.0", body)]).unwrap();
+        assert_eq!(advisory_ids(&findings), ["GHSA-1"]);
+        assert!(matches!(
+            &findings.facts[0],
+            Fact::Advisory { severity, summary, .. }
+                if severity == "critical" && summary == "Steals tokens."
+        ));
+    }
+
+    #[test]
+    fn shortens_text_after_a_whole_word() {
+        assert_eq!(shorten("short text", 10), "short text");
+        assert_eq!(
+            shorten("prototype pollution, in lodash", 22),
+            "prototype pollution…"
+        );
+        assert_eq!(shorten("żółćżółć", 4), "żółć…");
     }
 
     #[test]
